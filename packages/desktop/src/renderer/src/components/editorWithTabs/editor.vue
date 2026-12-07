@@ -66,7 +66,10 @@
         </div>
       </template>
     </el-dialog>
-    <editor-search v-if="!sourceCode" />
+    <editor-search
+      v-if="!sourceCode"
+      :get-search-selection="getSearchSelection"
+    />
   </div>
 </template>
 
@@ -261,6 +264,7 @@ const selectionChange = ref<ISelectionChangePayload | null>(null)
 // `shallowRef`: the engine instance is `markRaw`d anyway, and a deep ref
 // would map `Muya` through `UnwrapRef` and lose the class's own type.
 const editor = shallowRef<Muya | null>(null)
+const getSearchSelection = (): string => editor.value?.getSearchSelection() ?? ''
 watch(() => commandCenterStore.activeKeybindings, () => {
   editor.value?.refreshShortcutHints()
 })
@@ -1595,6 +1599,8 @@ const handleFileChange = (payload: unknown) => {
       loadingContent = true
       try {
         editor.value.replaceContent(newMarkdown)
+        // An unchanged body can still refer to a newly extracted asset root.
+        if (currentFile.value?.documentKind === 'textpack') handleInvalidateImageCache()
         if (id) engineHistoryByTab.set(id, editor.value.getHistory())
       } finally {
         loadingContent = false

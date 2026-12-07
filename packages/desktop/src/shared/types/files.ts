@@ -84,6 +84,8 @@ export interface IFileState {
   markdown: string
   documentKind: DocumentKind
   resourcePath: string
+  // Last acknowledged disk/save content; unknown for recovered drafts.
+  lastSavedMarkdown?: string
   isSaved: boolean
   encoding: FileEncoding
   lineEnding: LineEnding | string
