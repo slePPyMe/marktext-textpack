@@ -1,8 +1,9 @@
 import { expect, test } from '@playwright/test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import type { ElectronApplication } from 'playwright'
+import yauzl, { type Entry } from 'yauzl'
 import { expectNoRendererErrors, launchElectron, sendIpcToRenderer, setSourceMarkdown } from './helpers'
 
 const setSaveTarget = (app: ElectronApplication, target: string | null) =>
@@ -16,6 +17,38 @@ const setSaveTarget = (app: ElectronApplication, target: string | null) =>
       return { canceled: filePath === null, filePath: filePath ?? '' }
     }) as typeof dialog.showSaveDialog
   }, target)
+
+const readPackEntries = (pathname: string): Promise<Map<string, Buffer>> => new Promise((resolve, reject) => {
+  yauzl.open(pathname, { lazyEntries: true }, (error, archive) => {
+    if (error || !archive) {
+      reject(error ?? new Error('The TextPack archive was not opened'))
+      return
+    }
+    const entries = new Map<string, Buffer>()
+    archive.on('error', reject)
+    archive.on('end', () => resolve(entries))
+    archive.on('entry', (entry: Entry) => {
+      archive.openReadStream(entry, (streamError, stream) => {
+        if (streamError || !stream) {
+          archive.close()
+          reject(streamError ?? new Error('The TextPack entry was not opened'))
+          return
+        }
+        const chunks: Buffer[] = []
+        stream.on('data', chunk => chunks.push(Buffer.from(chunk)))
+        stream.on('error', error => {
+          archive.close()
+          reject(error)
+        })
+        stream.on('end', () => {
+          entries.set(entry.fileName, Buffer.concat(chunks))
+          archive.readEntry()
+        })
+      })
+    })
+    archive.readEntry()
+  })
+})
 
 const selectedFormat = (app: ElectronApplication) => app.evaluate(() => {
   const state = globalThis as typeof globalThis & {
@@ -175,5 +208,153 @@ test('Launching with a bundle directory opens the document instead of the folder
   } finally {
     if (running) await running.close()
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('TextBundle and TextPack round trips preserve heading syntax, tabs, Unicode spaces and images', async() => {
+  test.setTimeout(90_000)
+  const root = mkdtempSync(join(tmpdir(), 'mt-bundle-syntax-roundtrip-'))
+  const bundle = join(root, 'Syntax.textbundle')
+  const pack = join(root, 'Syntax.textpack')
+  const converted = join(root, 'Converted.textbundle')
+  const source = [
+    '  ##\t title  ####  ', '',
+    'Setext heading', '===\t', '',
+    '#\u00a0literal paragraph', '',
+    '# X ##\u00a0', '',
+    '- a', '\t~~~python', '\t\tpass', '', '\t~~~', '',
+    '~~~\u00a0js meta\u2003', 'x', '~~~', '',
+    '| \u00a0head\u00a0 |', '| --- |', '| \u2003body\u2003 |', '',
+    '![pixel](assets/pixel.png)', ''
+  ].join('\n')
+  const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRQ0AAAAASUVORK5CYII=', 'base64')
+  mkdirSync(join(bundle, 'assets'), { recursive: true })
+  writeFileSync(join(bundle, 'info.json'), '{"version":2}')
+  writeFileSync(join(bundle, 'text.md'), source)
+  writeFileSync(join(bundle, 'assets', 'pixel.png'), pixel)
+  const preferences = {
+    language: 'en', autoSave: false, endOfLine: 'lf',
+    trimUnnecessaryCodeBlockEmptyLines: false, listIndentation: 'tab'
+  }
+  const sessionBase = resolve(join(tmpdir(), 'marktext-textpack-sessions'))
+  const ownedSessions = new Set<string>()
+  const recordPackWorkspace = (workspace: string): void => {
+    const location = resolve(workspace)
+    const session = dirname(location)
+    if (dirname(session) !== sessionBase || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(basename(session)) || basename(location) !== 'content') return
+    const manifest = JSON.parse(readFileSync(join(session, 'manifest.json'), 'utf8')) as { physicalPath: string }
+    if (resolve(manifest.physicalPath) !== resolve(pack)) throw new Error('The workspace belongs to a different document')
+    ownedSessions.add(session)
+  }
+  const cleanPackWorkspaces = (): void => {
+    for (const session of ownedSessions) {
+      if (dirname(session) !== sessionBase) throw new Error('Unexpected session cleanup path')
+      rmSync(session, { recursive: true, force: true })
+    }
+  }
+  let running: ElectronApplication | null = null
+  try {
+    const first = await launchElectron([bundle], {
+      userDataDir: join(root, 'bundle-profile'), preferences, suppressErrorDialog: true
+    })
+    running = first.app
+    const firstImage = first.page.locator('img[src*="pixel.png"]').first()
+    await expect.poll(() => firstImage.evaluate(image => (image as HTMLImageElement).naturalWidth)).toBe(1)
+    await setSourceMarkdown(first.page, first.app, source.replace('Setext heading', 'Edited heading'))
+    await sendIpcToRenderer(first.app, 'mt::editor-ask-file-save')
+    const bodyPath = join(bundle, 'text.md')
+    await expect.poll(() => readFileSync(bodyPath, 'utf8')).toContain('Edited heading')
+    await expect(first.page.locator('.tabs-container > li.active')).not.toHaveClass(/unsaved/)
+    const saved = readFileSync(bodyPath, 'utf8')
+    const runtime = await first.page.evaluate(() => {
+      type CodeElement = Element & { __MUYA_BLOCK__?: {
+        getState(): { text: string }
+        muya: { options: { trimUnnecessaryCodeBlockEmptyLines: boolean; listIndentation: string | number } }
+      } }
+      const blocks = Array.from(document.querySelectorAll<CodeElement>('.mu-code-block'))
+      const options = blocks[0]?.__MUYA_BLOCK__?.muya.options
+      return {
+        trimUnnecessaryCodeBlockEmptyLines: options?.trimUnnecessaryCodeBlockEmptyLines,
+        codePayloads: blocks.map(block => block.__MUYA_BLOCK__?.getState().text)
+      }
+    })
+    expect(runtime.trimUnnecessaryCodeBlockEmptyLines).toBe(false)
+    expect(runtime.codePayloads).toEqual(['\tpass\n', 'x'])
+
+    await test.info().attach('first-save-syntax.json', {
+      body: Buffer.from(JSON.stringify({ saved, lines: saved.split('\n'), runtime }, null, 2)),
+      contentType: 'application/json'
+    })
+
+    for (const fragment of [
+      '  ##\t title  ####  \n', 'Edited heading\n===\t\n',
+      '#\u00a0literal paragraph\n', '# X ##\u00a0\n',
+      '~~~\u00a0js meta\u2003\nx\n~~~',
+      '\u00a0head\u00a0', '\u2003body\u2003', '![pixel](assets/pixel.png)'
+    ]) expect(saved).toContain(fragment)
+    expect(saved).toMatch(/^([ \t]+)~~~python\n\1\tpass\n(?:\1)?\n\1~~~$/m)
+    expect(readFileSync(join(bundle, 'assets', 'pixel.png'))).toEqual(pixel)
+    await setSaveTarget(first.app, pack)
+    await sendIpcToRenderer(first.app, 'mt::editor-ask-file-save-as')
+    await expect(first.page.locator('.tabs-container > li.active')).toHaveAttribute('title', pack)
+    const previousRoot = await first.page.evaluate(() => window.DIRNAME)
+    recordPackWorkspace(previousRoot)
+    expect(previousRoot).not.toBe(bundle)
+    const archived = await readPackEntries(pack)
+    expect(archived.get('text.md')?.toString('utf8')).toBe(saved)
+    expect(archived.get('assets/pixel.png')).toEqual(pixel)
+    await sendIpcToRenderer(first.app, 'mt::editor-close-tab')
+    await expect.poll(() => existsSync(previousRoot)).toBe(false)
+    await expectNoRendererErrors(first.app)
+    await first.app.close()
+    running = null
+
+    const second = await launchElectron([pack], {
+      userDataDir: join(root, 'pack-profile'), preferences, suppressErrorDialog: true
+    })
+    running = second.app
+    const secondImage = second.page.locator('img[src*="pixel.png"]').first()
+    await expect.poll(() => secondImage.evaluate(image => (image as HTMLImageElement).naturalWidth)).toBe(1)
+    const extracted = await second.page.evaluate(() => window.DIRNAME)
+    recordPackWorkspace(extracted)
+    expect(extracted).not.toBe(previousRoot)
+    expect(readFileSync(join(extracted, 'text.md'), 'utf8')).toBe(saved)
+    expect(readFileSync(join(extracted, 'assets', 'pixel.png'))).toEqual(pixel)
+    await setSaveTarget(second.app, converted)
+    await sendIpcToRenderer(second.app, 'mt::editor-ask-file-save-as')
+    await expect(second.page.locator('.tabs-container > li.active')).toHaveAttribute('title', converted)
+    expect(readFileSync(join(converted, 'text.md'), 'utf8')).toBe(saved)
+    expect(readFileSync(join(converted, 'assets', 'pixel.png'))).toEqual(pixel)
+    await expectNoRendererErrors(second.app)
+    await second.app.close()
+    running = null
+
+    const third = await launchElectron([converted], {
+      userDataDir: join(root, 'roundtrip-profile'), preferences, suppressErrorDialog: true
+    })
+    running = third.app
+    await expect(third.page.getByRole('textbox', { name: 'Document', exact: true })).toContainText('Edited heading')
+    await expect.poll(() => third.page.locator('img[src*="pixel.png"]').first()
+      .evaluate(image => (image as HTMLImageElement).naturalWidth)).toBe(1)
+    expect(readFileSync(join(converted, 'text.md'), 'utf8')).toBe(saved)
+    await expectNoRendererErrors(third.app)
+  } finally {
+    try {
+      if (running) {
+        try {
+          const page = running.windows()[0]
+          const workspace = page ? await page.evaluate(() => window.DIRNAME).catch(() => null) : null
+          if (workspace) recordPackWorkspace(workspace)
+        } finally {
+          await running.close()
+        }
+      }
+    } finally {
+      try {
+        cleanPackWorkspaces()
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
   }
 })
